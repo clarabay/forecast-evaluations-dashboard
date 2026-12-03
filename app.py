@@ -1179,11 +1179,6 @@ offsets. Vintages start 2024-11-19.
                 )
                 if _wis_single_date else False
             )
-            wis_pairwise = st.checkbox(
-                "Overlay pairwise relative WIS",
-                value=False,
-                key=f"wis_pairwise_{selected_hub_label}",
-            )
             wis_min_cov = st.checkbox(
                 "Exclude models with fewer than 25% of the total number of forecasts",
                 value=True,
@@ -1316,17 +1311,27 @@ offsets. Vintages start 2024-11-19.
                     _cap += f" · {len(_thin)} excluded"
                 st.caption(_cap)
                 st.markdown("##### Forecast WIS ratio")
-                # Sits with the chart rather than in the control column: it
-                # changes only this figure's vertical order, and it is read
-                # against the axis it reorders. Offered independently of the
-                # overlay — the sort is useful without the circles, and the
-                # circles without resorting the panels.
-                wis_order = st.radio(
-                    "Order models by",
-                    options=["Median WIS ratio", "Pairwise relative WIS"],
-                    key=f"wis_order_{selected_hub_label}",
-                    horizontal=True,
-                )
+                # Both sit with the chart rather than in the control column
+                # at the top: they change only this figure, and are read
+                # against the axis and the markers they act on. They stay two
+                # switches — the sort is useful without the circles, and the
+                # circles without resorting the panels. bottom alignment puts
+                # the checkbox on the radio's row of options rather than
+                # level with its label.
+                _ord_c, _ovl_c = st.columns([1.7, 1], vertical_alignment="bottom")
+                with _ord_c:
+                    wis_order = st.radio(
+                        "Order models by",
+                        options=["Median WIS ratio", "Pairwise relative WIS"],
+                        key=f"wis_order_{selected_hub_label}",
+                        horizontal=True,
+                    )
+                with _ovl_c:
+                    wis_pairwise = st.checkbox(
+                        "Overlay pairwise relative WIS",
+                        value=False,
+                        key=f"wis_pairwise_{selected_hub_label}",
+                    )
                 wis_fig = build_wis_boxplots(
                     plot_wis,
                     highlight_colors=wis_colors,
