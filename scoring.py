@@ -247,8 +247,25 @@ def pairwise_relative_wis(scores: pd.DataFrame, value_col: str = "wis") -> pd.Se
     base = (scores[task_keys + [base_col]]
             .drop_duplicates(subset=task_keys)
             .set_index(task_keys)[base_col])
+    # The baseline is normally one of the selected models, so its own pivoted
+    # column is already here. Adding the reconstructed one on top of it enters
+    # the baseline twice into every model's geometric mean. That cancels
+    # exactly where coverage is complete — the duplicated factor divides out of
+    # theta_m / theta_baseline — but not where it is ragged, because each pair
+    # is then averaged over its own overlap. Reuse the existing column when it
+    # is there, and synthesise one only when the selection has filtered the
+    # baseline's own rows out.
     BASE = "__baseline__"
-    wide[BASE] = base.reindex(wide.index)
+    _b = base.reindex(wide.index).to_numpy(dtype=float)
+    _dupe = None
+    if np.isfinite(_b).any():
+        _dupe = next((c for c in wide.columns
+                      if np.array_equal(wide[c].to_numpy(dtype=float), _b,
+                                        equal_nan=True)), None)
+    if _dupe is None:
+        wide[BASE] = _b
+    else:
+        BASE = _dupe
 
     models = [c for c in wide.columns]
     mat = wide.to_numpy(dtype=float)
@@ -276,8 +293,10 @@ def pairwise_relative_wis(scores: pd.DataFrame, value_col: str = "wis") -> pd.Se
     if not baseline_theta or not np.isfinite(baseline_theta):
         return pd.Series(dtype=float)
 
+    # Drop the synthetic column, which is not a model. When the baseline's own
+    # column was reused instead, it is a real model and stays, reading 1.0.
     return pd.Series({m: t / baseline_theta for m, t in thetas.items()
-                      if m != BASE}, dtype=float)
+                      if not (_dupe is None and m == BASE)}, dtype=float)
 
 
 def summarize_wis(scores: pd.DataFrame) -> pd.DataFrame:

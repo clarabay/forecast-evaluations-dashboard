@@ -707,6 +707,8 @@ def build_wis_boxplots(
     show_points: bool = False,
     point_budget: int = 25_000,
     pairwise_fn=None,
+    show_pairwise: bool = False,
+    order_by: str = "median",
 ) -> go.Figure:
     """
     When by_horizon=True: 2×2 subplot grid, one panel per horizon.
@@ -725,11 +727,17 @@ def build_wis_boxplots(
     is a backstop against a selection far larger than expected.
 
     pairwise_fn, when given, is called with each panel's own rows and returns a
-    model -> pairwise relative WIS Series, drawn as a circle on that model's
-    row. It is computed per panel rather than once for the whole selection
-    because each panel is a different horizon, and a single figure for all of
-    them would sit against boxes it was not derived from. Both quantities are
-    ratios against the same baseline, so they share the x-axis.
+    model -> pairwise relative WIS Series. It is computed per panel rather than
+    once for the whole selection because each panel is a different horizon, and
+    a single figure for all of them would sit against boxes it was not derived
+    from. Both quantities are ratios against the same baseline, so they share
+    the x-axis.
+
+    show_pairwise draws that Series as a circle on each model's row. order_by
+    chooses the vertical sort: "median" uses each box's own median WIS ratio,
+    "pairwise" uses the pairwise figure. The two are separate switches because
+    ordering by pairwise is useful whether or not the circles are drawn; both
+    need pairwise_fn, and either falls back to the median sort without it.
     """
     if wis_df.empty:
         return go.Figure()
@@ -798,11 +806,35 @@ def build_wis_boxplots(
         st_["upperfence"] = f["max"].reindex(st_.index).fillna(st_["q3"])
         return st_.sort_values("med", ascending=False)
 
-    def _add_pairwise(fig, df, row, col, model_order):
-        if pairwise_fn is None or not model_order:
-            return
+    def _panel_pairwise(df):
+        """Pairwise relative WIS over one panel's rows, or None.
+
+        Computed at most once per panel and shared by the ordering and the
+        marker layer, so turning both on does not pay for it twice.
+        """
+        if pairwise_fn is None:
+            return None
         pw = pairwise_fn(df)
-        if pw is None or len(pw) == 0:
+        return pw if pw is not None and len(pw) else None
+
+    def _order_models(stats, pw):
+        """Vertical order, worst first.
+
+        Plotly stacks the first category it sees at the bottom, so a descending
+        sort puts the best model at the top of the panel — the same convention
+        the median sort in _box_stats already uses. Models the pairwise
+        computation could not place (no task shared with any opponent) sort to
+        the bottom rather than dropping out of the axis.
+        """
+        if order_by != "pairwise" or pw is None:
+            return stats.index.tolist()
+        vals = [pw.get(str(m), float("nan")) for m in stats.index]
+        return (stats.assign(_pw=vals)
+                     .sort_values("_pw", ascending=False, na_position="first")
+                     .index.tolist())
+
+    def _add_pairwise(fig, df, row, col, model_order, pw):
+        if not show_pairwise or pw is None or not model_order:
             return
         # model_order holds the axis categories; the Series is keyed by plain
         # strings, so look up by str() and plot against the original value.
@@ -816,7 +848,7 @@ def build_wis_boxplots(
             marker=dict(symbol="circle", size=5, color=PAIRWISE_COLOR,
                         line=dict(width=1, color="white")),
             showlegend=False,
-            hovertemplate=("<b>%{y}</b><br>Pairwise rel. WIS: "
+            hovertemplate=("<b>%{y}</b><br>Pairwise relative WIS: "
                            "%{x:,.3f}<extra></extra>"),
         ), row=row, col=col)
 
@@ -826,7 +858,9 @@ def build_wis_boxplots(
             fig.add_vline(x=1.0, line=dict(color="#aaaaaa", width=1, dash="dot"),
                           row=row, col=col)
             return []
-        model_order = stats.index.tolist()
+        pw = (_panel_pairwise(df)
+              if (show_pairwise or order_by == "pairwise") else None)
+        model_order = _order_models(stats, pw)
         for model in model_order:
             r = stats.loc[model]
             median_val = float(r["med"])
@@ -848,7 +882,7 @@ def build_wis_boxplots(
                 hovertemplate=f"<b>{model}</b><br>Median WIS ratio: {median_val:.2f}<extra></extra>",
             ), row=row, col=col)
         _add_points(fig, df, row, col)
-        _add_pairwise(fig, df, row, col, model_order)
+        _add_pairwise(fig, df, row, col, model_order, pw)
         fig.add_vline(x=1.0, line=dict(color="#aaaaaa", width=1, dash="dot"), row=row, col=col)
         return model_order
 

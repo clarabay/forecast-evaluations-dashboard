@@ -1180,9 +1180,17 @@ offsets. Vintages start 2024-11-19.
                 if _wis_single_date else False
             )
             wis_pairwise = st.checkbox(
-                "Overlay pairwise rel. WIS",
+                "Overlay pairwise relative WIS",
                 value=False,
                 key=f"wis_pairwise_{selected_hub_label}",
+            )
+            # Offered independently of the overlay: the sort is useful on its
+            # own, and the overlay is useful without resorting the panels.
+            wis_order = st.radio(
+                "Order models by",
+                options=["Median WIS ratio", "Pairwise relative WIS"],
+                key=f"wis_order_{selected_hub_label}",
+                horizontal=True,
             )
             wis_min_cov = st.checkbox(
                 "Exclude models with fewer than 25% of the total number of forecasts",
@@ -1326,8 +1334,12 @@ offsets. Vintages start 2024-11-19.
                     baseline_label=hub.baseline,
                     # Passed as a function, not a precomputed mapping: each
                     # panel is one horizon and gets its own figure, derived
-                    # from exactly the rows that panel draws.
-                    pairwise_fn=(pairwise_relative_wis if wis_pairwise else None),
+                    # from exactly the rows that panel draws. Always supplied;
+                    # the two flags below decide whether it is actually called.
+                    pairwise_fn=pairwise_relative_wis,
+                    show_pairwise=wis_pairwise,
+                    order_by=("pairwise" if wis_order.startswith("Pairwise")
+                              else "median"),
                 )
                 st.plotly_chart(wis_fig, use_container_width=True, config={"displayModeBar": False})
                 if wis_pairwise:
