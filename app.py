@@ -35,7 +35,8 @@ from data_loader import (
     load_versioned_truth,
     token_rejected,
 )
-from scoring import compute_coverage, compute_wis, summarize_coverage, summarize_wis
+from scoring import (compute_coverage, compute_wis, pairwise_relative_wis,
+                     summarize_coverage, summarize_wis)
 from plots import (
     WIS_DECOMP_COLS,
     HIGHLIGHT_BLUE,
@@ -1178,6 +1179,11 @@ offsets. Vintages start 2024-11-19.
                 )
                 if _wis_single_date else False
             )
+            wis_pairwise = st.checkbox(
+                "Overlay pairwise rel. WIS",
+                value=False,
+                key=f"wis_pairwise_{selected_hub_label}",
+            )
             wis_min_cov = st.checkbox(
                 "Exclude models with fewer than 25% of the total number of forecasts",
                 value=True,
@@ -1318,8 +1324,18 @@ offsets. Vintages start 2024-11-19.
                     log_scale=wis_log,
                     by_horizon=wis_by_horizon,
                     baseline_label=hub.baseline,
+                    # Passed as a function, not a precomputed mapping: each
+                    # panel is one horizon and gets its own figure, derived
+                    # from exactly the rows that panel draws.
+                    pairwise_fn=(pairwise_relative_wis if wis_pairwise else None),
                 )
                 st.plotly_chart(wis_fig, use_container_width=True, config={"displayModeBar": False})
+                if wis_pairwise:
+                    st.caption(
+                        "● Pairwise relative WIS for that model over the rows in "
+                        "its own panel — a single figure per model, on the same "
+                        "baseline-relative scale as the boxes."
+                    )
 
                 # ── WIS decomposition ──────────────────────────────────────
                 # This chart carries its own location and forecast-date

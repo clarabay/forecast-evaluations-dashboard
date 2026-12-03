@@ -31,6 +31,9 @@ HIGHLIGHT_BLUE = "#1F4E99"
 # WIS decomposition. Deliberately muted and outside the highlight trio above,
 # which colours the model labels on the same chart.
 WIS_DISPERSION_COLOR = "#78B7A2"
+# Charcoal so the pairwise overlay reads as an annotation on the boxes
+# rather than a second category competing with the teal.
+PAIRWISE_COLOR       = "#333333"
 WIS_UNDER_COLOR      = "#0072B2"
 WIS_OVER_COLOR       = "#D55E00"
 
@@ -703,6 +706,7 @@ def build_wis_boxplots(
     location_names: dict[str, str] | None = None,
     show_points: bool = False,
     point_budget: int = 25_000,
+    pairwise_fn=None,
 ) -> go.Figure:
     """
     When by_horizon=True: 2×2 subplot grid, one panel per horizon.
@@ -719,6 +723,13 @@ def build_wis_boxplots(
     ~271k points and 14MB — a smear rather than something hoverable, and a
     return of the payload the summary-based boxes exist to avoid. point_budget
     is a backstop against a selection far larger than expected.
+
+    pairwise_fn, when given, is called with each panel's own rows and returns a
+    model -> pairwise relative WIS Series, drawn as a circle on that model's
+    row. It is computed per panel rather than once for the whole selection
+    because each panel is a different horizon, and a single figure for all of
+    them would sit against boxes it was not derived from. Both quantities are
+    ratios against the same baseline, so they share the x-axis.
     """
     if wis_df.empty:
         return go.Figure()
@@ -787,6 +798,28 @@ def build_wis_boxplots(
         st_["upperfence"] = f["max"].reindex(st_.index).fillna(st_["q3"])
         return st_.sort_values("med", ascending=False)
 
+    def _add_pairwise(fig, df, row, col, model_order):
+        if pairwise_fn is None or not model_order:
+            return
+        pw = pairwise_fn(df)
+        if pw is None or len(pw) == 0:
+            return
+        # model_order holds the axis categories; the Series is keyed by plain
+        # strings, so look up by str() and plot against the original value.
+        pts = [(m, float(pw[str(m)])) for m in model_order
+               if str(m) in pw.index and pd.notna(pw[str(m)])]
+        if not pts:
+            return
+        ms, xs = zip(*pts)
+        fig.add_trace(go.Scatter(
+            x=list(xs), y=list(ms), mode="markers",
+            marker=dict(symbol="circle", size=5, color=PAIRWISE_COLOR,
+                        line=dict(width=1, color="white")),
+            showlegend=False,
+            hovertemplate=("<b>%{y}</b><br>Pairwise rel. WIS: "
+                           "%{x:,.3f}<extra></extra>"),
+        ), row=row, col=col)
+
     def _add_boxes(fig, df, row, col):
         stats = _box_stats(df)
         if stats is None:
@@ -815,6 +848,7 @@ def build_wis_boxplots(
                 hovertemplate=f"<b>{model}</b><br>Median WIS ratio: {median_val:.2f}<extra></extra>",
             ), row=row, col=col)
         _add_points(fig, df, row, col)
+        _add_pairwise(fig, df, row, col, model_order)
         fig.add_vline(x=1.0, line=dict(color="#aaaaaa", width=1, dash="dot"), row=row, col=col)
         return model_order
 
