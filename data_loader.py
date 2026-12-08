@@ -115,6 +115,22 @@ class HubConfig:
     default_models: list = field(default_factory=list)  # highlighted/default eval models
     min_forecast_date: Optional[str] = None  # earliest valid forecast date for this target
     epistorm_models: list = field(default_factory=list)  # Epistorm/Northeastern submissions
+    # Reference models rather than entries, highlighted apart from the rest.
+    # Hubverse metadata has an optional baseline_model flag, but only 29 of the
+    # 164 FluSight files set it and neither the COVID nor the Metrocast hub
+    # uses it at all — FluSight-baseline and CMU-climate_baseline do not carry
+    # it. So the flag seeds this list rather than being read at runtime, and
+    # the rest comes from the model_name each team wrote. See
+    # scripts/scan_baseline_metadata.py, which regenerates the evidence.
+    baseline_models: list = field(default_factory=list)
+    # Whether the per-chart pickers on the Forecast Skill tab open on every
+    # model instead of on default_models. The flu hubs field far too many
+    # entries to chart at once — the hospitalizations target alone has ninety —
+    # so they open on the short list, while the COVID and Metrocast hubs are
+    # small enough that showing everything is the more useful default. Set per
+    # hub rather than off a model count, so a thin week cannot silently flip a
+    # hub from one behaviour to the other.
+    skill_chart_all_models: bool = False
     unit_noun: str = ""    # e.g. "hospitalizations"; blank for proportion targets,
                            # where a bare number reads better than a unit phrase
     ensemble_model: Optional[str] = None  # named explicitly: several hubs carry a
@@ -161,6 +177,27 @@ _EPISTORM_FLU = [
     "Gatech-ensemble_stat",
 ]
 
+# baseline_model: true in the hub metadata, plus the two the flag misses:
+# FluSight-baseline (the hub's own reference) and CMU-climate_baseline (named
+# "climatological baseline"). UGA_CEID-Walk has no telling name but does set
+# the flag. Deliberately excluded: UMass-trends_ensemble and fjordhest-ensemble
+# mention baselines only as ingredients, BFrimpong-sirs* set the flag to false.
+_BASELINES_FLU = [
+    "FluSight-baseline",
+    "BFrimpong-baseline",
+    "CMU-climate_baseline",
+    "NU_Baselines-logrw",
+    "NU_Baselines-naive",
+    "UGA_CEID-Walk",
+    # Left out on purpose: FluSight's *_cat reference models (baseline_cat,
+    # dist_cat, equal_cat, national_cat) forecast the rate-change category, and
+    # FluSight-base_seasonal forecasts season peak week and peak intensity
+    # ("peak inc flu hosp" / "peak week inc flu hosp", horizon NA). None of them
+    # submit the weekly incidence target this dashboard scores, so none can ever
+    # carry a WIS row or appear as a reference baseline.
+]
+
+
 HUB_CONFIGS: dict[str, HubConfig] = {
     "Flu Hospitalizations": HubConfig(
         label            = "Flu Hospitalizations",
@@ -202,6 +239,7 @@ HUB_CONFIGS: dict[str, HubConfig] = {
             "Epistorm-Ensemble_Flu",
         ],
         epistorm_models   = _EPISTORM_FLU,
+        baseline_models   = _BASELINES_FLU,
     ),
     "Flu ED Visits": HubConfig(
         label              = "Flu ED Visits",
@@ -242,6 +280,7 @@ HUB_CONFIGS: dict[str, HubConfig] = {
             "Xi_lab-Agents_Adapt",
         ],
         epistorm_models    = _EPISTORM_FLU,
+        baseline_models    = _BASELINES_FLU,
     ),
     "COVID Hospitalizations": HubConfig(
         label            = "COVID Hospitalizations",
@@ -274,6 +313,10 @@ HUB_CONFIGS: dict[str, HubConfig] = {
             "NEU_ISI-AdaptiveEnsemble",
             "MOBS-GLEAM_COVID",
         ],
+        # No file in this hub sets baseline_model at all; both of these are
+        # named as baselines in their own model_name.
+        baseline_models  = ["CovidHub-baseline", "CMU-climate_baseline"],
+        skill_chart_all_models = True,
     ),
     "Metrocast": HubConfig(
         label            = "Metrocast",
@@ -310,6 +353,8 @@ HUB_CONFIGS: dict[str, HubConfig] = {
             "MOBS-EpyStrain_Flu",
         ],
         epistorm_models  = ["MOBS-EpyStrain_Flu"],
+        baseline_models  = ["epiENGAGE-baseline"],
+        skill_chart_all_models = True,
     ),
 }
 

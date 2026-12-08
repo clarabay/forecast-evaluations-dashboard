@@ -35,11 +35,21 @@ from data_loader import (
     load_versioned_truth,
     token_rejected,
 )
-from scoring import (compute_coverage, compute_wis, pairwise_relative_wis,
-                     summarize_coverage, summarize_wis)
+from scoring import (WIS_DEFAULT_SORT, WIS_SORT_ASCENDING, compute_coverage,
+                     compute_skill, compute_wis, pairwise_relative_wis,
+                     rebaseline, summarize_coverage, summarize_skill,
+                     summarize_wis)
+
+# The columns identifying one forecast task, used for counting how much a
+# chosen baseline covers.
+_TASK_KEYS = ["location", "horizon", "reference_date", "target_end_date"]
 from plots import (
+    build_skill_bars,
+    build_skill_by_horizon,
+    build_skill_heatmap,
     WIS_DECOMP_COLS,
     HIGHLIGHT_BLUE,
+    HIGHLIGHT_GREEN,
     HIGHLIGHT_RED,
     HIGHLIGHT_TEAL,
     TEAL,
@@ -273,26 +283,34 @@ _HIGHLIGHT_TEAL_EXTRA     = []
 def _highlight_groups(hub, all_models: list[str]) -> dict[str, str]:
     """Map model -> highlight colour for the WIS boxplot and table.
 
-    Three groups, in precedence order so a model never lands in two:
-      dark blue  the hub ensemble and baseline — the two references everything
-                 else is read against
-      red        the hub's primary models, minus those two and the demoted
+    Four groups, in precedence order so a model never lands in two:
+      dark blue  the hub ensemble — the headline reference
+      green      the baselines, including the one the WIS ratio divides by,
+                 which sits at 1.0 by construction
+      red        the hub's primary models, minus the above and the demoted
       teal       the remaining Epistorm models, plus the extras above
+
+    References outrank entries: a baseline listed in default_models reads as a
+    baseline, not as a primary model, which is why green comes before red.
 
     Intersected with all_models throughout, so a name that is configured but
     not yet submitting is simply absent rather than colouring a row that is
     not there.
     """
     available = set(all_models)
-    # The baseline shares the ensemble's colour: both are references rather
-    # than entries, and the baseline sits at a ratio of 1.0 by construction.
-    blue = [m for m in (*hub_ensemble_models(hub), hub.baseline)
-            if m and m in available]
+    blue = [m for m in hub_ensemble_models(hub) if m and m in available]
     blue_set = set(blue)
+
+    # hub.baseline is included explicitly: it is what every ratio is taken
+    # against, so it belongs here even if a hub's list were to omit it.
+    green = [m for m in dict.fromkeys([*hub.baseline_models, hub.baseline])
+             if m and m in available and m not in blue_set]
+    green_set = set(green)
 
     red = [
         m for m in hub.default_models
-        if m in available and m not in blue_set and m not in _HIGHLIGHT_DEMOTE_TO_TEAL
+        if m in available and m not in blue_set and m not in green_set
+        and m not in _HIGHLIGHT_DEMOTE_TO_TEAL
     ]
     red_set = set(red)
 
@@ -300,12 +318,63 @@ def _highlight_groups(hub, all_models: list[str]) -> dict[str, str]:
     teal = [
         m for m in teal_candidates
         if m in available and m not in red_set and m not in blue_set
+        and m not in green_set
     ]
 
     colors = {m: HIGHLIGHT_RED for m in red}
     colors.update({m: HIGHLIGHT_TEAL for m in teal})
+    colors.update({m: HIGHLIGHT_GREEN for m in green})
     colors.update({m: HIGHLIGHT_BLUE for m in blue})
     return colors
+
+
+# Legend wording for each highlight colour, in the order a reader meets them:
+# the two references first, then the two Epistorm tiers.
+_HIGHLIGHT_LEGEND = [
+    (HIGHLIGHT_BLUE,  "Hub ensemble"),
+    (HIGHLIGHT_GREEN, "Baseline"),
+    (HIGHLIGHT_RED,   "Epistorm primary"),
+    (HIGHLIGHT_TEAL,  "Epistorm other"),
+]
+
+
+def _highlight_legend_html(colors: dict[str, str], models) -> str:
+    """Key to the model-name colours, covering only the groups actually drawn.
+
+    Keyed off the colours of the models in view rather than off the hub config:
+    narrowing the selection, or the minimum-forecasts filter dropping a whole
+    group, would otherwise leave a legend entry pointing at rows that are not
+    on the chart. Returns "" when nothing is highlighted at all.
+
+    Styled to match the axis labels it explains — bold italic for a highlighted
+    group, plain grey for everything else.
+    """
+    drawn = [str(m) for m in models]
+    shown = {colors.get(m) for m in drawn}
+    parts = [
+        f"<span style='color:{c};font-weight:700;font-style:italic'>{label}</span>"
+        for c, label in _HIGHLIGHT_LEGEND if c in shown
+    ]
+    if not parts:
+        return ""
+    if any(colors.get(m) is None for m in drawn):
+        parts.append("<span style='color:#aaaaaa'>all others</span>")
+    sep = "<span style='color:#cccccc'> &nbsp;·&nbsp; </span>"
+    return ("<div style='font-size:0.8rem;line-height:1.6;margin:-0.25rem 0 0.35rem'>"
+            + sep.join(parts) + "</div>")
+
+
+def _baseline_options(hub, available) -> list[str]:
+    """Models offered as the reference baseline, hub's own first.
+
+    Restricted to the models tagged as baselines, so the menu stays short and
+    every entry is defensible as a reference. Intersected with what is actually
+    scored in the current selection — a baseline that did not submit cannot be
+    divided by.
+    """
+    seen = {str(m) for m in available}
+    return [m for m in dict.fromkeys([hub.baseline, *hub.baseline_models])
+            if m and m in seen]
 
 
 def _epistorm_available(hub, all_models: list[str]) -> list[str]:
@@ -391,6 +460,43 @@ def _apply_decomp_epistorm(key: str, options: list[str], epistorm: list[str],
     on = st.session_state.get(f"{key}_epistorm", False)
     st.session_state[key] = ([m for m in epistorm if m in options] if on
                              else list(fallback))
+
+
+def _chart_model_picker(prefix: str, hub_label: str, options: list[str],
+                        default: list[str], epistorm: list[str],
+                        label: str = "Models to include") -> list[str]:
+    """
+    A 'Models to include' expander scoped to one chart rather than one tab.
+
+    Same three controls and same layout as the tab-wide expanders — Epistorm
+    only, select all / none, then a three-column grid of per-model boxes — so
+    the two skill charts that carry their own picker are operated the same way
+    as everything else on the page. They need one because neither is legible
+    with ninety models on it, while the ranking and the overview table beside
+    it still want the full set.
+
+    Opens on `default` rather than on all or none. As in the coverage tab, the
+    per-model `value` only applies on the first render: once a key holds state
+    Streamlit ignores it, and the two checkboxes above drive the boxes through
+    callbacks instead. Options that disappear when the scope or reference
+    changes simply stop being drawn, so no selection has to be pruned.
+    """
+    options = list(options)
+    default_set = {m for m in default if m in options}
+    epi = [m for m in epistorm if m in options]
+    with st.expander(label, expanded=False):
+        _epistorm_checkbox(prefix, hub_label, options, epi)
+        select_all = _select_all_checkbox(prefix, hub_label, options, False)
+        cols = st.columns(3)
+        picked = [
+            m for i, m in enumerate(options)
+            if cols[i % 3].checkbox(
+                m,
+                value=select_all or (not select_all and m in default_set),
+                key=f"{prefix}_chk_{hub_label}_{m}",
+            )
+        ]
+    return picked or [m for m in options if m in default_set] or options
 
 
 def _mirror_to_top(echo_key: str, target_key: str) -> None:
@@ -587,7 +693,9 @@ def _wis_findings(table: pd.DataFrame, selection: str) -> str:
 
     n = len(table)
     better = int((table["Median WIS ratio"] < 1).sum())
-    best = table.iloc[0]                      # table arrives sorted by median ratio
+    # Looked up by value, not position: the table is sorted by whichever column
+    # the reader picked, so iloc[0] is no longer the best median ratio.
+    best = table.loc[table["Median WIS ratio"].idxmin()]
     bits = [
         f"For {selection}, <b>{better} of {n}</b> "
         f"{'model has' if n == 1 else 'models have'} a median WIS ratio below 1."
@@ -610,6 +718,31 @@ def _wis_findings(table: pd.DataFrame, selection: str) -> str:
         lead += "."
     bits.append(lead)
 
+    return " ".join(bits)
+
+
+def _skill_findings(table: pd.DataFrame, reference: str, selection: str) -> str:
+    """One sentence describing what the skill results for this selection show."""
+    if table.empty or "Skill score" not in table.columns:
+        return ""
+
+    # Split by horizon repeats every model once per panel, so count distinct
+    # models rather than rows, and lead with the best single figure.
+    scored = table.dropna(subset=["Skill score"])
+    if scored.empty:
+        return ""
+    n = scored["Model"].nunique()
+    better = scored.loc[scored["Skill score"] > 0, "Model"].nunique()
+    best = scored.loc[scored["Skill score"].idxmax()]
+
+    bits = [
+        f"For {selection}, <b>{better} of {n}</b> "
+        f"{'model beats' if n == 1 else 'models beat'} <b>{reference}</b>."
+    ]
+    where = (f" at horizon {int(best['Horizon'])}"
+             if "Horizon" in table.columns and pd.notna(best.get("Horizon")) else "")
+    bits.append(f"<b>{best['Model']}</b> has the highest skill score "
+                f"({best['Skill score']:.3f}){where}.")
     return " ".join(bits)
 
 
@@ -726,10 +859,11 @@ def render_hub(selected_hub_label: str) -> None:
         )
 
     # ── Inner tabs ─────────────────────────────────────────────────────────────
-    tab_forecast, tab_wis, tab_coverage = st.tabs([
+    tab_forecast, tab_wis, tab_coverage, tab_skill = st.tabs([
         "Forecast Plots",
         "WIS Evaluation",
         "Coverage Calibration",
+        "Forecast Skill",
     ])
 
     # ═══════════════════════════════════════════════════════════════════════════
@@ -1132,6 +1266,22 @@ offsets. Vintages start 2024-11-19.
             wis_all_locs = wis_loc_name == "All locations"
             wis_location = None if wis_all_locs else name_to_fips[wis_loc_name]
 
+            # Options come from the hub model list rather than from the scores,
+            # which do not exist yet at control time. A baseline that turns out
+            # to have no rows in the current selection is reported below.
+            _base_opts = _baseline_options(hub, all_models)
+            wis_baseline = (
+                st.selectbox(
+                    "Baseline",
+                    options=_base_opts,
+                    key=f"wis_baseline_{selected_hub_label}",
+                    help="Every ratio on this tab is taken against this model. "
+                         "A baseline that submitted less often shrinks the "
+                         "comparison to the tasks it covers.",
+                )
+                if len(_base_opts) > 1 else hub.baseline
+            )
+
         with wis_c2:
             # index is passed only on the first run. The duplicate pickers by
             # the table write these same keys from their callback, and passing
@@ -1188,17 +1338,17 @@ offsets. Vintages start 2024-11-19.
         # Written through a placeholder so the findings sentence can be appended
         # once the table below has been computed, without moving the box.
         wis_note_intro = (
-            f"Models are evaluated by their WIS relative to the {hub.baseline}. A lower WIS "
+            f"Models are evaluated by their WIS relative to the {wis_baseline}. A lower WIS "
             f"is better, and a WIS ratio below 1 indicates performance better than the baseline."
         )
         with wis_note:
             wis_note_slot = st.empty()
         wis_note_slot.markdown(_note_box(wis_note_intro), unsafe_allow_html=True)
 
-        wis_models_options = [m for m in all_models if m != hub.baseline]
+        wis_models_options = [m for m in all_models if m != wis_baseline]
         # The baseline is excluded from the plot, so drop it from the Epistorm set
         # too — its WIS ratio is 1 by definition and it would just be a flat row.
-        wis_epistorm = [m for m in _epistorm_available(hub, all_models) if m != hub.baseline]
+        wis_epistorm = [m for m in _epistorm_available(hub, all_models) if m != wis_baseline]
         with st.expander("Models to include", expanded=False):
             _epistorm_checkbox("wis", selected_hub_label, wis_models_options, wis_epistorm)
             select_all = _select_all_checkbox("wis", selected_hub_label, wis_models_options, True)
@@ -1229,7 +1379,7 @@ offsets. Vintages start 2024-11-19.
                     location=wis_location,
                 )
             else:
-                wis_load_models = sorted(set(all_models) | {hub.baseline})
+                wis_load_models = sorted(set(all_models) | {hub.baseline, wis_baseline})
                 wis_cache_key = (selected_hub_label, tuple(wis_load_models), tuple(eval_ref_dates), wis_location)
 
                 if st.session_state.get(f"_wis_cache_key_{selected_hub_label}") != wis_cache_key:
@@ -1257,7 +1407,32 @@ offsets. Vintages start 2024-11-19.
 
                 wis_results = st.session_state.get(f"_wis_results_{selected_hub_label}", pd.DataFrame())
 
-            if wis_results.empty:
+            # One place to switch the reference. Both branches above produce a
+            # table keyed to the hub's own baseline; this re-derives the ratio
+            # columns, after which the plots, the table and both pairwise
+            # columns follow without knowing anything changed.
+            _rebased_empty = False
+            if wis_baseline != hub.baseline and not wis_results.empty:
+                _n_before = len(wis_results.drop_duplicates(subset=_TASK_KEYS))
+                wis_results = rebaseline(wis_results, wis_baseline)
+                _rebased_empty = wis_results.empty
+                if not _rebased_empty:
+                    _n_after = len(wis_results.drop_duplicates(subset=_TASK_KEYS))
+                    if _n_after < _n_before:
+                        st.caption(
+                            f"Re-based on **{wis_baseline}**, which submitted "
+                            f"{_n_after:,} of the {_n_before:,} forecast tasks in "
+                            f"this selection. Every model below is scored on "
+                            f"that subset."
+                        )
+
+            if _rebased_empty:
+                st.warning(
+                    f"**{wis_baseline}** has no scored forecasts in this "
+                    f"selection, so there is nothing to take a ratio against. "
+                    f"Pick another baseline or widen the evaluation scope."
+                )
+            elif wis_results.empty:
                 # Every number on this tab is a ratio against the baseline, and
                 # add_wis_ratio inner-joins on it, so a location the baseline
                 # skipped drops out for *every* model. The generic message sent
@@ -1269,12 +1444,12 @@ offsets. Vintages start 2024-11-19.
                     _base_rows = filter_scores(
                         precomputed_wis,
                         ref_dates=eval_ref_dates,
-                        models=[hub.baseline],
+                        models=[wis_baseline],
                     )
                     _base_locs = set(_base_rows["location"].astype(str))
                     if _base_locs and str(wis_location) not in _base_locs:
                         _msg = (
-                            f"No **{hub.baseline}** forecast covers {wis_loc_name} in "
+                            f"No **{wis_baseline}** forecast covers {wis_loc_name} in "
                             f"this range, so no WIS ratio can be computed for it — "
                             f"every model is scored relative to that baseline. Other "
                             f"locations are unaffected, and the Coverage tab, which "
@@ -1283,7 +1458,7 @@ offsets. Vintages start 2024-11-19.
                 st.warning(_msg)
             else:
                 plot_wis = wis_results[
-                    (wis_results["model"] != hub.baseline) &
+                    (wis_results["model"] != wis_baseline) &
                     (wis_results["model"].isin(wis_models_shown))
                 ].copy()
 
@@ -1327,6 +1502,13 @@ offsets. Vintages start 2024-11-19.
                     value=False,
                     key=f"wis_pairwise_{selected_hub_label}",
                 )
+                # Above the chart, not below: the figure runs to several
+                # thousand pixels, so a key at the foot would be nowhere near
+                # the names it explains.
+                _legend = _highlight_legend_html(
+                    wis_colors, plot_wis["model"].unique())
+                if _legend:
+                    st.markdown(_legend, unsafe_allow_html=True)
                 wis_fig = build_wis_boxplots(
                     plot_wis,
                     highlight_colors=wis_colors,
@@ -1334,7 +1516,7 @@ offsets. Vintages start 2024-11-19.
                     show_points=wis_points,
                     log_scale=wis_log,
                     by_horizon=wis_by_horizon,
-                    baseline_label=hub.baseline,
+                    baseline_label=wis_baseline,
                     # Passed as a function, not a precomputed mapping: each
                     # panel is one horizon and gets its own figure, derived
                     # from exactly the rows that panel draws. Always supplied;
@@ -1515,7 +1697,7 @@ offsets. Vintages start 2024-11-19.
                                 ref_dates=[dec_date],
                                 location=name_to_fips[dec_loc_name],
                             )
-                            _dec_df = _dec_df[_dec_df["model"] != hub.baseline]
+                            _dec_df = _dec_df[_dec_df["model"] != wis_baseline]
                             _dec_label = f"{dec_date} · {dec_loc_name}"
 
                         # One model by default: every model at once is 50+ stacked
@@ -1574,7 +1756,15 @@ offsets. Vintages start 2024-11-19.
                         else:
                             st.caption("Select a model to see its decomposition.")
 
-                wis_table = summarize_wis(plot_wis)
+                # Read before the widget is drawn, because the table has to
+                # exist to build the note box above it. Streamlit has already
+                # put last run's choice in session_state by now, so the table
+                # and the selectbox further down always agree.
+                _sort_key = f"wis_sort_{selected_hub_label}"
+                wis_table = summarize_wis(
+                    plot_wis,
+                    sort_by=st.session_state.get(_sort_key, WIS_DEFAULT_SORT),
+                )
                 if not wis_table.empty:
                     _findings = _wis_findings(
                         wis_table,
@@ -1594,7 +1784,7 @@ offsets. Vintages start 2024-11-19.
                     # control without Streamlit warning that a default and a
                     # session value disagree.
                     st.session_state[_echo_scope] = eval_scope
-                    _e1, _e2, _ = st.columns([1.4, 1.4, 2.2])
+                    _e1, _e2, _e3 = st.columns([1.4, 1.4, 2.2])
                     with _e1:
                         st.selectbox(
                             "Evaluation scope",
@@ -1614,6 +1804,20 @@ offsets. Vintages start 2024-11-19.
                                 args=(_echo_date,
                                       f"wis_single_date_{selected_hub_label}"),
                             )
+                    # Sorting server-side rather than leaving it to the column
+                    # headers: st.dataframe's own sort happens in the browser
+                    # and is not reported back, so Rank could not follow it.
+                    # Here the chosen column drives both the order and Rank.
+                    _sort_opts = [c for c in wis_table.columns
+                                  if c in WIS_SORT_ASCENDING]
+                    # A stale choice from a selection that had the log column
+                    # would otherwise be a value absent from options.
+                    if st.session_state.get(_sort_key) not in _sort_opts:
+                        st.session_state[_sort_key] = WIS_DEFAULT_SORT
+                    with _e3:
+                        st.selectbox("Sort by", options=_sort_opts,
+                                     key=_sort_key)
+
                     # Same models the boxplot picks out, styled to match. Number
                     # formatting moves into the Styler because column_config
                     # formats are not applied to a styled frame.
@@ -1629,6 +1833,7 @@ offsets. Vintages start 2024-11-19.
                     # pairwise column is absent from scores built before it
                     # existed, and Styler.format raises on a key it cannot find.
                     _wis_fmt = {k: v for k, v in {
+                        "Rank":                    "{:.0f}",
                         "Median WIS ratio":        "{:.3f}",
                         "Pairwise rel. WIS":       "{:.3f}",
                         "Pairwise rel. WIS (log)": "{:.3f}",
@@ -1648,22 +1853,29 @@ offsets. Vintages start 2024-11-19.
             st.markdown(f"""
 **Weighted Interval Score (WIS)** measures forecast accuracy combining sharpness and calibration.
 
-**WIS ratio** = model WIS ÷ {hub.baseline} WIS.
+**WIS ratio** = model WIS ÷ {wis_baseline} WIS.
 - Ratio **< 1** → better than baseline
 - Ratio **> 1** → worse than baseline
 - Dotted line marks ratio = 1.0
 
-Each panel shows one forecast horizon (0–3 weeks ahead).
-Models are sorted by median WIS ratio (best at top). Highlighted models are shown in teal bold,
-in both the plot and the summary table.
+Each panel shows one forecast horizon (0–3 weeks ahead). The plot's vertical order follows the
+**Order models by** control above it, and the table's follows its own **Sort by** box, both
+best-first. Model names are colour-coded in both the plot and the summary table: **dark blue**
+for the hub ensemble, **green** for baselines, **red** for Epistorm's primary submissions and
+**teal** for its remaining ones. `{wis_baseline}` itself is not plotted — its ratio is 1.0 on
+every task by construction — so the green rows are the other hub baselines.
 
 ##### Summary table columns
 
+**Rank** — position in the column the table is currently sorted by, counting best first, so it
+changes with **Sort by**. Models level on that column share a rank, and one the column has no
+value for is left unranked.
+
 **Median WIS ratio** — the middle WIS ratio across every forecast the model made in the
-selected range. Robust to outliers, and what the rows are sorted by.
+selected range. Robust to outliers, and the default sort.
 
 **Pairwise rel. WIS** — a like-for-like comparison against the other selected models, with
-`{hub.baseline}` fixed at 1.0. For each pair of models it takes only the forecast tasks
+`{wis_baseline}` fixed at 1.0. For each pair of models it takes only the forecast tasks
 *both* submitted, divides their mean WIS, then takes the geometric mean of those ratios
 across all opponents and rescales so the baseline reads 1.0.
 
@@ -1883,6 +2095,332 @@ Compare against 0.50 and 0.95.
 
 **Forecasts** — how many model-location-horizon-date combinations went into the row. A low
 count means sparse coverage, so treat that row's position with caution.
+""")
+
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # Tab 4 — Forecast Skill
+    # ═══════════════════════════════════════════════════════════════════════════
+    with tab_skill:
+        # Same shape as the other evaluation tabs: controls squeezed left,
+        # explanation on the right so it sits above the figures.
+        sk_c1, sk_c2, sk_c3, sk_note = st.columns([1.4, 1.4, 1.5, 2.7])
+
+        with sk_c1:
+            sk_loc_name = st.selectbox(
+                "Location",
+                options=["All locations"] + loc_names,
+                index=0,
+                key=f"sk_location_{selected_hub_label}",
+            )
+            sk_all_locs = sk_loc_name == "All locations"
+            sk_location = None if sk_all_locs else name_to_fips[sk_loc_name]
+
+            _sk_base_opts = _baseline_options(hub, all_models)
+            sk_reference = (
+                st.selectbox(
+                    "Reference baseline",
+                    options=_sk_base_opts,
+                    key=f"sk_reference_{selected_hub_label}",
+                    help="The skill score is taken against this model, over the "
+                         "forecast tasks each model shares with it.",
+                )
+                if len(_sk_base_opts) > 1 else hub.baseline
+            )
+
+        with sk_c2:
+            sk_scope_options = ["Selected forecast date"] + season_options
+            sk_eval_scope = st.radio(
+                "Evaluation scope",
+                options=sk_scope_options,
+                index=1 if len(sk_scope_options) > 1 else 0,
+                key=f"sk_eval_scope_{selected_hub_label}",
+            )
+            if sk_eval_scope == "Selected forecast date":
+                _sk_dates = get_all_available_dates(selected_hub_label, all_models)
+                if _min_date:
+                    _sk_dates = [d for d in _sk_dates if d >= _min_date]
+                if _sk_dates:
+                    sk_single_date = st.selectbox(
+                        "Forecast date",
+                        options=list(reversed(_sk_dates)),
+                        index=0,
+                        key=f"sk_single_date_{selected_hub_label}",
+                    )
+                    sk_eval_ref_dates = [sk_single_date]
+                else:
+                    sk_eval_ref_dates = []
+            else:
+                sk_eval_ref_dates = season_dates.get(sk_eval_scope, [])
+
+        with sk_c3:
+            sk_by_horizon = st.checkbox(
+                "Split by horizon", value=False,
+                key=f"sk_by_horizon_{selected_hub_label}")
+            sk_min_cov = st.checkbox(
+                "Exclude models with fewer than 25% of the total number of forecasts",
+                value=True,
+                key=f"sk_min_cov_{selected_hub_label}",
+            )
+
+        sk_note_intro = (
+            "The <b>skill score</b> compares each model's mean score to a reference "
+            "forecast and to an optimal one: "
+            "<code>(S<sub>ref</sub> &minus; S<sub>model</sub>) / "
+            "(S<sub>ref</sub> &minus; S<sub>optimal</sub>)</code>. "
+            "<b>1</b> matches the optimal forecast, <b>0</b> matches the reference, and a "
+            "negative value is worse than the reference. Scores are mean "
+            "<b>log-transformed WIS</b>, averaged before the ratio is taken, over the "
+            "tasks each model shares with the reference."
+        )
+        with sk_note:
+            sk_note_slot = st.empty()
+        sk_note_slot.markdown(_note_box(sk_note_intro), unsafe_allow_html=True)
+
+        sk_models_options = [m for m in all_models if m != sk_reference]
+        sk_epistorm = [m for m in _epistorm_available(hub, all_models)
+                       if m != sk_reference]
+        with st.expander("Models to include", expanded=False):
+            _epistorm_checkbox("sk", selected_hub_label, sk_models_options, sk_epistorm)
+            sk_select_all = _select_all_checkbox(
+                "sk", selected_hub_label, sk_models_options, True)
+            sk_chk_cols = st.columns(3)
+            sk_models_shown = [
+                m for i, m in enumerate(sk_models_options)
+                if sk_chk_cols[i % 3].checkbox(
+                    m, value=sk_select_all,
+                    key=f"sk_chk_{selected_hub_label}_{m}")
+            ]
+        if not sk_models_shown:
+            sk_models_shown = sk_models_options
+
+        sk_colors = _highlight_groups(hub, all_models)
+
+        if not sk_eval_ref_dates:
+            st.info("No forecast dates in the selected evaluation range.")
+        else:
+            _sk_pre = load_precomputed(selected_hub_label, "wis")
+            if _sk_pre.empty:
+                st.warning(
+                    "Skill scores read the precomputed WIS table, which is not "
+                    "available for this hub. Run scripts/build_scores.py to "
+                    "generate it."
+                )
+            else:
+                sk_scores = filter_scores(
+                    _sk_pre, ref_dates=sk_eval_ref_dates, location=sk_location)
+                # The reference has to stay in the frame to be divided by, so it
+                # is kept here and dropped inside compute_skill.
+                sk_scores = sk_scores[
+                    sk_scores["model"].astype(str)
+                    .isin([*sk_models_shown, sk_reference])
+                ]
+
+                _sk_overall = compute_skill(sk_scores, sk_reference)
+                if _sk_overall.empty:
+                    st.warning(
+                        f"**{sk_reference}** has no scored forecasts overlapping "
+                        f"the selected models in this range, so no skill score "
+                        f"can be computed. Pick another reference or widen the "
+                        f"evaluation scope."
+                    )
+                else:
+                    # Same guard as the WIS tab. A model sharing one task with
+                    # the reference gets a mean of one number, which lands
+                    # anywhere; the ensemble is the yardstick because it submits
+                    # on every task.
+                    _ens = [m for m in hub_ensemble_models(hub) if m]
+                    _ens_n = len(
+                        sk_scores[sk_scores["model"].astype(str).isin(_ens)]
+                        .drop_duplicates(subset=_TASK_KEYS)
+                    )
+                    _sk_floor = int(_ens_n * 0.25)
+                    _sk_thin = sorted(
+                        _sk_overall.loc[_sk_overall["n"] < _sk_floor, "model"])
+                    if sk_min_cov and _ens_n and _sk_thin:
+                        sk_scores = sk_scores[
+                            ~sk_scores["model"].astype(str).isin(_sk_thin)]
+                        _sk_overall = compute_skill(sk_scores, sk_reference)
+
+                    _sk_cap = (
+                        f"{len(_sk_overall)} models · "
+                        f"{'all locations' if sk_all_locs else sk_loc_name} · "
+                        f"reference **{sk_reference}** over "
+                        f"{len(sk_scores[sk_scores['model'].astype(str) == sk_reference].drop_duplicates(subset=_TASK_KEYS)):,} "
+                        f"forecast tasks"
+                    )
+                    if sk_min_cov and _ens_n and _sk_thin:
+                        _sk_cap += f" · {len(_sk_thin)} excluded"
+                    st.caption(_sk_cap)
+
+                    sk_table = summarize_skill(
+                        sk_scores, sk_reference, by_horizon=sk_by_horizon)
+                    if not sk_table.empty:
+                        sk_note_slot.markdown(
+                            _note_box(sk_note_intro,
+                                      _skill_findings(sk_table, sk_reference,
+                                                      _selection_label(
+                                                          sk_eval_scope,
+                                                          sk_eval_ref_dates,
+                                                          sk_all_locs,
+                                                          sk_loc_name))),
+                            unsafe_allow_html=True)
+
+                    def _style_sk_highlight(row):
+                        colour = sk_colors.get(row["Model"])
+                        css = (f"color: {colour}; font-weight: 700"
+                               if colour else "")
+                        return [css] * len(row)
+
+                    # The bars are the ranking and the table is the same
+                    # ranking with the numbers on it, so they belong beside
+                    # each other rather than a screen apart. Matching the
+                    # table's height to the figure's keeps the two aligned.
+                    _sk_fig_h = max(20 * len(_sk_overall) + 140, 320)
+                    sk_bar_col, sk_table_col = st.columns([3, 2])
+
+                    with sk_bar_col:
+                        st.markdown("##### Skill by model")
+                        _legend = _highlight_legend_html(
+                            sk_colors, _sk_overall["model"].unique())
+                        if _legend:
+                            st.markdown(_legend, unsafe_allow_html=True)
+                        if sk_by_horizon:
+                            st.caption(
+                                "Bars pool every horizon. Use the table beside "
+                                "them, or the horizon chart, for the split."
+                            )
+                        st.plotly_chart(
+                            build_skill_bars(_sk_overall, sk_colors, sk_reference),
+                            use_container_width=True,
+                            config={"displayModeBar": False})
+
+                    with sk_table_col:
+                        st.markdown("##### Skill overview")
+                        if sk_table.empty:
+                            st.info("No models to rank in this selection.")
+                        else:
+                            # Rank, model, score and coverage only. The two mean
+                            # WIS columns are the ratio's working rather than a
+                            # result, and they pushed the table past the width
+                            # it now has to share with the bars.
+                            _sk_cols = ([c for c in ("Rank", "Horizon", "Model",
+                                                     "Skill score", "Forecasts")
+                                         if c in sk_table.columns])
+                            _sk_show = sk_table[_sk_cols]
+                            _sk_fmt = {k: v for k, v in {
+                                "Rank":        "{:.0f}",
+                                "Horizon":     "{:.0f}",
+                                "Skill score": "{:.3f}",
+                                "Forecasts":   "{:,.0f}",
+                            }.items() if k in _sk_show.columns}
+                            st.dataframe(
+                                _sk_show.style
+                                .apply(_style_sk_highlight, axis=1)
+                                .format(_sk_fmt, na_rep="—"),
+                                use_container_width=True,
+                                hide_index=True,
+                                height=_sk_fig_h,
+                            )
+
+                    st.markdown("##### Skill by horizon")
+                    # Every model at once is an unreadable thicket of lines, so
+                    # this chart carries its own picker and opens on the hub's
+                    # default set — the Epistorm submissions, the ensemble and
+                    # the baseline — the same models the coverage tab starts on.
+                    _skh_options = sorted(_sk_overall["model"].astype(str))
+                    # Small hubs chart every model; the flu hubs would be a
+                    # thicket, so they open on the hub's short list instead.
+                    _skh_default = (
+                        list(_skh_options) if hub.skill_chart_all_models
+                        else [m for m in hub.default_models if m in _skh_options])
+                    _skh_epi = [m for m in _epistorm_available(hub, _skh_options)
+                                if m in _skh_options]
+                    _skh_models = _chart_model_picker(
+                        "skh", selected_hub_label,
+                        _skh_options, _skh_default, _skh_epi)
+                    st.caption(
+                        "Skill against a baseline whose own performance degrades "
+                        "with horizon can rise with horizon even as absolute "
+                        "accuracy falls."
+                    )
+                    _skh_df = compute_skill(sk_scores, sk_reference,
+                                            group_cols=("horizon",))
+                    _skh_df = _skh_df[_skh_df["model"].isin(_skh_models)]
+                    st.plotly_chart(
+                        build_skill_by_horizon(_skh_df, sk_colors, sk_reference),
+                        use_container_width=True,
+                        config={"displayModeBar": False})
+
+                    if sk_all_locs:
+                        st.markdown("##### Skill by location")
+                        _skl_models = _chart_model_picker(
+                            "skl", selected_hub_label,
+                            _skh_options, _skh_default, _skh_epi)
+                        st.caption(
+                            "One cell per model and location: teal beats the "
+                            "reference, red loses to it. Models run worst to "
+                            "best up the axis and locations easiest to hardest "
+                            "across it, so a vertical red band is a location "
+                            "nobody forecasts well rather than a bad model."
+                        )
+                        _skl_df = compute_skill(sk_scores, sk_reference,
+                                                group_cols=("location",))
+                        _skl_df = _skl_df[_skl_df["model"].isin(_skl_models)]
+                        st.plotly_chart(
+                            build_skill_heatmap(
+                                _skl_df, sk_colors, sk_reference,
+                                dict(zip(loc_fips, loc_names))),
+                            use_container_width=True,
+                            config={"displayModeBar": False})
+
+        with st.expander("About the skill score"):
+            st.markdown(f"""
+The **skill score** places a model's performance between two benchmarks rather than reporting it
+in isolation, following Bay et al.,
+[*Quantifying advances in infectious disease forecast skill across seasons and pathogens*](https://doi.org/10.64898/2026.09.29.26364307):
+
+`skill = (S_reference − S_model) / (S_reference − S_optimal)`
+
+where each `S` is a **mean** proper score. The averaging happens *before* the ratio, and both
+means are taken over the same set of forecasting tasks.
+
+- **1** — equivalent to the optimal forecast
+- **0** — no improvement on the reference
+- **negative** — worse than the reference
+
+##### The optimal forecast
+
+The paper uses a retrospective **hindcast** as the optimal model, which treats the observed data
+as a noisy signal and so sets a realistic ceiling rather than a perfect one. No hindcast is
+available in this dashboard, so `S_optimal` is fixed at **0** — a forecast with zero error and
+complete confidence. That makes the score reduce to `1 − S_model / S_reference`.
+
+This matters for interpretation: a perfect-forecast ceiling is unreachable in practice, so
+scores here are **lower than the paper's** for the same forecasts, and the distance remaining
+to 1 overstates how much skill is actually available.
+
+##### The scale
+
+Scores are **log-transformed WIS** (`log({hub.log_offset:g} + x)` applied to forecasts and
+observations before scoring). On the natural scale WIS is an absolute error, so peak weeks and
+high-count locations would dominate every mean and the skill score would describe the peak
+rather than the season.
+
+##### Shared tasks
+
+Each model is scored only on the forecast tasks it shares with the reference, and the
+**Forecasts** column gives that count. This is what makes ragged coverage tolerable, but a
+reference that submitted rarely shrinks the comparison for everybody — the caption above the
+charts reports how many tasks the reference actually covers.
+
+##### Choosing a reference
+
+The menu offers the models tagged as baselines in each hub's metadata. They are not
+interchangeable: a naive baseline is a low bar that most models clear, while a random-walk
+baseline is a much stricter test. The paper also finds that skill measured against a baseline
+whose own accuracy degrades with horizon can *increase* with horizon even though absolute
+accuracy falls — so compare horizons against a baseline that performs consistently across them.
 """)
 
 

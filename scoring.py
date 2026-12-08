@@ -212,6 +212,141 @@ def compute_wis(
                          baseline_model)
 
 
+# Columns add_wis_ratio derives. Dropped before re-deriving them, so a second
+# pass does not collide with the first one's output.
+_BASELINE_COLS = ["wis_baseline", "wis_log_baseline", "wis_ratio"]
+
+
+def rebaseline(scores: pd.DataFrame, baseline_model: str) -> pd.DataFrame:
+    """
+    Re-express an already-scored table against a different baseline model.
+
+    The precomputed tables carry wis_baseline / wis_log_baseline / wis_ratio
+    fixed to the hub's own baseline. This throws those away and derives them
+    again from `baseline_model`'s own rows, so everything downstream — the
+    ratio boxplots, the summary table, both pairwise columns — follows without
+    knowing the baseline changed.
+
+    add_wis_ratio joins inner, so tasks the new baseline did not submit are
+    dropped. That is the intended semantics: a model is compared to the
+    baseline only where the two actually overlap. It does mean a sparse
+    baseline shrinks the evaluation, which the caller should surface.
+
+    Returns an empty frame if that model has no rows here.
+    """
+    if scores.empty or not baseline_model:
+        return scores
+    present = scores["model"].astype(str) == str(baseline_model)
+    if not present.any():
+        return pd.DataFrame()
+    bare = scores.drop(columns=[c for c in _BASELINE_COLS if c in scores.columns])
+    return add_wis_ratio(bare, baseline_model)
+
+
+# No hindcast is available here, so the optimal score is the degenerate one: a
+# forecast with zero error and full confidence. The skill score keeps the term
+# explicitly rather than cancelling it out, so dropping a hindcast in later
+# means changing this one value.
+SKILL_OPTIMAL_SCORE = 0.0
+
+
+def compute_skill(scores: pd.DataFrame,
+                  reference_model: str,
+                  group_cols: tuple = (),
+                  value_col: str = "wis_log",
+                  optimal_score: float = SKILL_OPTIMAL_SCORE) -> pd.DataFrame:
+    """
+    Murphy skill score per model, against `reference_model`.
+
+        SS = (S_ref - S_model) / (S_ref - S_optimal)
+
+    S is a mean proper score, so the averaging happens *before* the ratio, and
+    both means are taken over the same set of forecasting tasks — the ones the
+    model and the reference both submitted. Each model therefore gets its own
+    overlap with the reference, which is what makes ragged coverage tolerable;
+    the returned `n` says how big that overlap was, and should be shown.
+
+    SS = 1 matches the optimal forecast, 0 matches the reference, negative is
+    worse than the reference. With optimal_score left at 0 (no hindcast) this
+    reduces to 1 - mean(S_model) / mean(S_ref).
+
+    value_col defaults to the log-transformed WIS, which is the scale the skill
+    score is defined on here: on the natural scale WIS is an absolute error, so
+    peak weeks and large locations would dominate every mean.
+
+    group_cols adds keys to aggregate within — ("horizon",) for a skill per
+    horizon, ("location",) for one per location. The reference model itself is
+    dropped from the result: its skill is 0 everywhere by construction.
+    """
+    needed = {"model", value_col}
+    if scores.empty or not reference_model or not needed.issubset(scores.columns):
+        return pd.DataFrame()
+
+    as_str = scores["model"].astype(str)
+    ref = (scores.loc[as_str == str(reference_model), _RATIO_KEYS + [value_col]]
+           .rename(columns={value_col: "_ref_score"}))
+    if ref.empty:
+        return pd.DataFrame()
+
+    merged = scores.merge(ref, on=_RATIO_KEYS, how="inner")
+    merged = merged[merged["model"].astype(str) != str(reference_model)]
+    if merged.empty:
+        return pd.DataFrame()
+
+    keys = [*group_cols, "model"]
+    # observed=True: model is categorical in the precomputed tables, and
+    # without it every unused category comes back as an all-NaN row.
+    out = (merged.groupby(keys, observed=True)
+           .agg(mean_score=(value_col, "mean"),
+                mean_reference=("_ref_score", "mean"),
+                n=(value_col, "size"))
+           .reset_index())
+
+    spread = out["mean_reference"] - optimal_score
+    # A reference that scores the optimum leaves nothing to improve on, and the
+    # skill score is undefined rather than infinite.
+    out["skill"] = np.where(spread > 0,
+                            (out["mean_reference"] - out["mean_score"]) / spread,
+                            np.nan)
+    out["model"] = out["model"].astype(str)
+    return out
+
+
+def summarize_skill(scores: pd.DataFrame,
+                    reference_model: str,
+                    by_horizon: bool = False,
+                    value_col: str = "wis_log") -> pd.DataFrame:
+    """
+    One row per model (or per model and horizon) ready for display.
+
+    Thin wrapper over compute_skill that renames to display columns and sorts
+    best-first, with Rank derived the same way the WIS table does it.
+    """
+    group = ("horizon",) if by_horizon else ()
+    raw = compute_skill(scores, reference_model, group_cols=group,
+                        value_col=value_col)
+    if raw.empty:
+        return pd.DataFrame()
+
+    out = raw.rename(columns={
+        "model": "Model", "horizon": "Horizon", "skill": "Skill score",
+        "mean_score": "Mean WIS (log)", "mean_reference": "Reference WIS (log)",
+        "n": "Forecasts",
+    })
+    cols = (["Horizon"] if by_horizon else []) + [
+        "Model", "Skill score", "Mean WIS (log)", "Reference WIS (log)", "Forecasts"]
+    out = out[cols]
+    sort_cols = (["Horizon"] if by_horizon else []) + ["Skill score"]
+    out = (out.sort_values(sort_cols, ascending=[True] * len(group) + [False],
+                           na_position="last", kind="mergesort")
+              .reset_index(drop=True))
+    # Competition ranking within each horizon panel, so ties share a number.
+    rank = (out.groupby("Horizon")["Skill score"] if by_horizon
+            else out["Skill score"])
+    out.insert(0, "Rank", rank.rank(method="min", ascending=False).astype("Int64"))
+    return out
+
+
 def pairwise_relative_wis(scores: pd.DataFrame, value_col: str = "wis") -> pd.Series:
     """
     Pairwise relative WIS, one value per model, with the baseline at 1.0.
@@ -299,12 +434,33 @@ def pairwise_relative_wis(scores: pd.DataFrame, value_col: str = "wis") -> pd.Se
                       if not (_dupe is None and m == BASE)}, dtype=float)
 
 
-def summarize_wis(scores: pd.DataFrame) -> pd.DataFrame:
+# Which direction counts as "better" for each summary column, so the table can
+# be put best-first whichever column the reader sorts on. Lower is better for
+# the ratios, higher for the two counts.
+WIS_SORT_ASCENDING = {
+    "Model":                   True,
+    "Median WIS ratio":        True,
+    "Pairwise rel. WIS":       True,
+    "Pairwise rel. WIS (log)": True,
+    "Beats baseline":          False,
+    "Forecasts":               False,
+}
+
+WIS_DEFAULT_SORT = "Median WIS ratio"
+
+
+def summarize_wis(scores: pd.DataFrame,
+                  sort_by: str = WIS_DEFAULT_SORT) -> pd.DataFrame:
     """
     One row per model summarising the WIS scores currently in view.
 
     Expects the output of compute_wis / the precomputed table, already filtered
-    to whatever the user selected. Sorted best-first by median WIS ratio.
+    to whatever the user selected.
+
+    sort_by names the column to order on, best-first in that column's own sense
+    (see WIS_SORT_ASCENDING); an unknown name falls back to the median ratio.
+    Rank is then derived from that same column rather than carried over from a
+    fixed sort, so it always numbers the order actually on screen.
     """
     if scores.empty:
         return pd.DataFrame()
@@ -328,9 +484,22 @@ def summarize_wis(scores: pd.DataFrame) -> pd.DataFrame:
         out.insert(2, "Pairwise rel. WIS (log)",
                    out.index.astype(str).map(
                        pairwise_relative_wis(scores, value_col="wis_log")))
-    out = out.sort_values("Median WIS ratio").reset_index()
-    out = out.rename(columns={"model": "Model"})
-    out.insert(0, "Rank", range(1, len(out) + 1))
+    out = out.reset_index().rename(columns={"model": "Model"})
+
+    if sort_by not in out.columns:
+        sort_by = WIS_DEFAULT_SORT
+    ascending = WIS_SORT_ASCENDING.get(sort_by, True)
+    # mergesort is the stable one, so models tied on the sort column keep their
+    # alphabetical order from the groupby instead of shuffling between reruns.
+    out = (out.sort_values(sort_by, ascending=ascending, na_position="last",
+                           kind="mergesort")
+              .reset_index(drop=True))
+    # Competition ranking off the sort column itself, not row position: ties
+    # share a number (common on Forecasts), and a model the column has no value
+    # for gets no rank rather than a misleading one.
+    out.insert(0, "Rank", out[sort_by]
+               .rank(method="min", ascending=ascending)
+               .astype("Int64"))
     return out
 
 

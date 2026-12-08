@@ -21,12 +21,15 @@ from plotly.subplots import make_subplots
 # ── Design constants ───────────────────────────────────────────────────────────
 
 TEAL = "#17B1BF"
-# Three highlight groups on the WIS tab. Teal is the existing accent; red marks
-# the primary Epistorm submissions and dark blue the hub ensemble, which is the
-# reference everything else is read against.
-HIGHLIGHT_RED  = "#C44E52"   # muted brick; #D62728 read as harsh beside the teal
-HIGHLIGHT_TEAL = TEAL
-HIGHLIGHT_BLUE = "#1F4E99"
+# Four highlight groups on the WIS tab. Teal is the existing accent; red marks
+# the primary Epistorm submissions, dark blue the hub ensemble and green the
+# baselines — the two kinds of reference everything else is read against.
+HIGHLIGHT_RED   = "#C44E52"  # muted brick; #D62728 read as harsh beside the teal
+HIGHLIGHT_TEAL  = TEAL
+HIGHLIGHT_BLUE  = "#1F4E99"
+# Kept well off the teal in hue (137 vs 185) and dark enough to stay readable
+# as small bold label text on white, which #55A868 was not.
+HIGHLIGHT_GREEN = "#2E8B57"
 
 # WIS decomposition. Deliberately muted and outside the highlight trio above,
 # which colours the model labels on the same chart.
@@ -1248,4 +1251,241 @@ def build_wis_decomposition(
         axis = "xaxis" if idx == 0 else f"xaxis{idx + 1}"
         if axis in fig.layout:
             fig.layout[axis].update(title_text="")
+    return fig
+
+
+# ── Tab 4: Forecast Skill ──────────────────────────────────────────────────────
+
+# Positive skill beats the reference, negative loses to it. Two colours rather
+# than one so the sign reads before any axis is consulted; the red is the
+# highlight brick at low alpha so it sits with the palette instead of shouting.
+SKILL_POS_COLOR = TEAL
+SKILL_NEG_COLOR = HIGHLIGHT_RED
+
+
+def _skill_ticktext(model_order, highlight_colors):
+    """Axis labels coloured by highlight group, matching the WIS tab."""
+    return [
+        f"<b><i><span style='color:{highlight_colors[m]}'>{m}</span></i></b>"
+        if m in highlight_colors
+        else f"<span style='color:#aaaaaa'>{m}</span>"
+        for m in model_order
+    ]
+
+
+def _skill_zero_line(fig, reference_label, **kw):
+    """The reference's own skill, which is 0 everywhere by construction."""
+    fig.add_vline(x=0.0, line=dict(color="#aaaaaa", width=1, dash="dot"), **kw)
+
+
+def build_skill_bars(
+    skill_df: pd.DataFrame,
+    highlight_colors: dict[str, str] | None = None,
+    reference_label: str = "baseline",
+) -> go.Figure:
+    """
+    One bar per model, best skill at the top, zero marking the reference.
+
+    Expects the output of compute_skill with no grouping: columns model, skill,
+    n. Bars are coloured by sign so a model that loses to the reference is
+    obvious without reading the axis.
+    """
+    if skill_df.empty or "skill" not in skill_df.columns:
+        return go.Figure()
+
+    d = skill_df.dropna(subset=["skill"]).copy()
+    if d.empty:
+        return go.Figure()
+    d["model"] = d["model"].astype(str)
+    # Ascending, because plotly stacks the first category at the bottom.
+    d = d.sort_values("skill", ascending=True, kind="mergesort")
+    highlight_colors = dict(highlight_colors or {})
+
+    n = d["n"] if "n" in d.columns else pd.Series([0] * len(d), index=d.index)
+    fig = go.Figure(go.Bar(
+        x=d["skill"], y=d["model"], orientation="h",
+        marker=dict(color=[SKILL_POS_COLOR if v >= 0 else SKILL_NEG_COLOR
+                           for v in d["skill"]],
+                    line=dict(width=0)),
+        customdata=list(n),
+        hovertemplate=("<b>%{y}</b><br>Skill score: %{x:,.3f}"
+                       "<br>%{customdata:,} forecasts<extra></extra>"),
+        showlegend=False,
+    ))
+    _skill_zero_line(fig, reference_label)
+
+    order = d["model"].tolist()
+    fig.update_yaxes(tickmode="array", tickvals=order,
+                     ticktext=_skill_ticktext(order, highlight_colors),
+                     tickfont=dict(size=11, color="dimgray"),
+                     showgrid=False, linecolor="#cccccc")
+    fig.update_xaxes(title_text=f"Skill score vs {reference_label}",
+                     title_standoff=12, showgrid=True, gridcolor="#eeeeee",
+                     linecolor="#cccccc", zeroline=False)
+    fig.update_layout(
+        **_BASE_LAYOUT, title_text="", hovermode="closest",
+        height=max(20 * len(order) + 140, 320),
+        margin=dict(l=220, r=30, t=20, b=60),
+    )
+    return fig
+
+
+def build_skill_by_horizon(
+    skill_df: pd.DataFrame,
+    highlight_colors: dict[str, str] | None = None,
+    reference_label: str = "baseline",
+) -> go.Figure:
+    """
+    Skill against horizon, one line per model.
+
+    Expects compute_skill grouped by ("horizon",). Lines are coloured from the
+    coverage tab's palette, one colour per model with a legend, rather than by
+    highlight group: the groups put five Epistorm models on the same red and
+    made them impossible to tell apart. `highlight_colors` is still used, but
+    only to bold the group's entries in the legend, so the colour carries the
+    identity and the weight carries the group.
+
+    Best-first, so the legend reads as a ranking at the longest horizon. The
+    caller is expected to pass a short selection; every model at once is a
+    thicket whatever the palette.
+    """
+    if skill_df.empty or "horizon" not in skill_df.columns:
+        return go.Figure()
+
+    d = skill_df.dropna(subset=["skill"]).copy()
+    if d.empty:
+        return go.Figure()
+    d["model"] = d["model"].astype(str)
+    highlight_colors = dict(highlight_colors or {})
+
+    order = (d.groupby("model", observed=True)["skill"].mean()
+             .sort_values(ascending=False).index.tolist())
+
+    # The palette runs out at twelve, and the default selection can be larger,
+    # so each time round it the dash changes: a repeated colour is then still
+    # unambiguous rather than two indistinguishable lines in the legend.
+    dashes = ["solid", "dash", "dot", "dashdot"]
+
+    fig = go.Figure()
+    for i, model in enumerate(order):
+        g = d[d["model"] == model].sort_values("horizon")
+        colour = SET2_PALETTE[i % len(SET2_PALETTE)]
+        dash = dashes[(i // len(SET2_PALETTE)) % len(dashes)]
+        label = f"<b>{model}</b>" if model in highlight_colors else model
+        fig.add_trace(go.Scatter(
+            x=g["horizon"], y=g["skill"], mode="lines+markers", name=label,
+            legendgroup=model,
+            line=dict(color=colour, width=2, dash=dash),
+            marker=dict(size=6, color=colour),
+            hovertemplate=(f"<b>{model}</b><br>Horizon %{{x}}"
+                           "<br>Skill score: %{y:,.3f}<extra></extra>"),
+        ))
+
+    fig.add_hline(y=0.0, line=dict(color="#aaaaaa", width=1, dash="dot"))
+    fig.update_xaxes(title_text="Horizon (weeks ahead)", title_standoff=12,
+                     dtick=1, showgrid=True, gridcolor="#eeeeee",
+                     linecolor="#cccccc")
+    fig.update_yaxes(title_text=f"Skill score vs {reference_label}",
+                     title_standoff=12, showgrid=True, gridcolor="#eeeeee",
+                     linecolor="#cccccc", zeroline=False)
+    fig.update_layout(
+        **_BASE_LAYOUT, title_text="", hovermode="closest",
+        height=max(460, 22 * len(order) + 120),
+        margin=dict(l=70, r=30, t=20, b=60),
+        showlegend=True,
+        legend=dict(orientation="v", yanchor="top", y=1.0, xanchor="left",
+                    x=1.01, font=dict(size=11), itemsizing="constant",
+                    bgcolor="rgba(0,0,0,0)"),
+    )
+    return fig
+
+
+# Diverging red-grey-teal, with the neutral stop at the exact middle so zero —
+# the reference's own skill — always sits at the centre of the colour bar. Grey
+# rather than white there, so a cell on the reference reads as "on the line"
+# instead of as a hole in the grid.
+SKILL_DIVERGING = [
+    [0.0, SKILL_NEG_COLOR],
+    [0.5, "#f2f2f2"],
+    [1.0, SKILL_POS_COLOR],
+]
+
+
+def build_skill_heatmap(
+    skill_df: pd.DataFrame,
+    highlight_colors: dict[str, str] | None = None,
+    reference_label: str = "baseline",
+    location_names: dict[str, str] | None = None,
+) -> go.Figure:
+    """
+    Model-by-location grid of skill scores, red below the reference and teal above.
+
+    Expects compute_skill grouped by ("location",). Rows are ordered by median
+    skill so the ranking still reads top to bottom, and columns by mean skill
+    across models, which puts the locations everybody finds easy on one side and
+    the hard ones on the other — the band structure is the point of the grid.
+
+    The colour range is symmetric about zero and clipped to a robust limit, so
+    the reference sits at the centre of the colour bar whatever is on the chart.
+    """
+    if skill_df.empty or "location" not in skill_df.columns:
+        return go.Figure()
+
+    d = skill_df.dropna(subset=["skill"]).copy()
+    if d.empty:
+        return go.Figure()
+    d["model"] = d["model"].astype(str)
+    highlight_colors = dict(highlight_colors or {})
+    location_names = dict(location_names or {})
+    d["loc_name"] = d["location"].astype(str).map(lambda l: location_names.get(l, l))
+
+    # Worst first on the y-axis: plotly stacks the first category at the bottom.
+    model_order = (d.groupby("model", observed=True)["skill"].median()
+                   .sort_values(ascending=True).index.tolist())
+    loc_order = (d.groupby("loc_name", observed=True)["skill"].mean()
+                 .sort_values(ascending=False).index.tolist())
+
+    grid = (d.pivot_table(index="model", columns="loc_name", values="skill",
+                          aggfunc="mean")
+             .reindex(index=model_order, columns=loc_order))
+
+    # Symmetric about zero, so the colour bar is centred on the reference and a
+    # cell's distance from grey means the same thing either side of it.
+    #
+    # The limit is the 95th percentile of |skill|, not the data's extremes:
+    # skill is capped at 1 above but has no floor, and a few cells run to -90
+    # where a model's mean error is two orders of magnitude over the
+    # reference's. Scaling to those would flatten every other cell to one shade.
+    # The percentile lands near 0.78 on every hub and selection, so the view
+    # stays comparable as the picker changes. Clipping only affects colour, and
+    # hover still reports the true value.
+    _vals = d["skill"].to_numpy(dtype=float)
+    lim = float(np.nanpercentile(np.abs(_vals), 95))
+    lim = max(lim, 0.05)
+
+    fig = go.Figure(go.Heatmap(
+        z=grid.to_numpy(dtype=float),
+        x=loc_order, y=model_order,
+        colorscale=SKILL_DIVERGING, zmid=0.0, zmin=-lim, zmax=lim,
+        xgap=1, ygap=1,
+        hovertemplate=("<b>%{y}</b><br>%{x}"
+                       "<br>Skill score: %{z:,.3f}<extra></extra>"),
+        colorbar=dict(
+            title=dict(text=f"Skill vs<br>{reference_label}", side="right",
+                       font=dict(size=11)),
+            thickness=12, len=0.5, yanchor="top", y=1.0,
+            tickfont=dict(size=10, color="dimgray"),
+            outlinewidth=0,
+        ),
+    ))
+
+    fig.update_yaxes(tickmode="array", tickvals=model_order,
+                     ticktext=_skill_ticktext(model_order, highlight_colors),
+                     tickfont=dict(size=11, color="dimgray"),
+                     showgrid=False, linecolor="#cccccc")
+    fig.update_xaxes(tickfont=dict(size=10, color="dimgray"), tickangle=-60,
+                     showgrid=False, linecolor="#cccccc", side="bottom")
+    fig.update_layout(**_BASE_LAYOUT, title_text="", hovermode="closest",
+                      height=max(18 * len(model_order) + 200, 360),
+                      margin=dict(l=220, r=30, t=20, b=130))
     return fig
