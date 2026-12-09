@@ -165,6 +165,7 @@ _EPISTORM_FLU = [
     # automatically on their first submission. _epistorm_available() intersects
     # against the live model list, so an absent name is simply ignored.
     "NU-FLARE",
+    "NU_EMBERS-MELT",
     "MOBS-GLEAM_NCB_FLUH",
     "MOBS-GLEAM_PONG",
     "MIGHTE-Base",
@@ -228,6 +229,7 @@ HUB_CONFIGS: dict[str, HubConfig] = {
             "NU-PGF_FLUH",
             "NU_UCSD-GLEAM_AI_FLUH",
             "NU-EMBERS",
+            "NU_EMBERS-MELT",
             "NU-FLARE",
             "MOBS-GLEAM_NCB_FLUH",
             "MOBS-GLEAM_PONG",
@@ -272,6 +274,7 @@ HUB_CONFIGS: dict[str, HubConfig] = {
             "MOBS-EpyStrain_Flu",
             "NEU_ISI-FluBcast",
             "NU-EMBERS",
+            "NU_EMBERS-MELT",
             "NU-FLARE",
             "MIGHTE-Base",
             "Xi_lab-GLEAM_AI",
