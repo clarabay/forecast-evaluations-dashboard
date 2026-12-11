@@ -199,6 +199,11 @@ h5 {
     line-height: 1.65;
     color: #6a6a6a;
 }
+/* Two separate statements rather than one run-on line: the funding and
+   contact details, then the AI-use declaration. Spaced, not ruled — a
+   hairline here would read as a second footer. */
+.ack p { margin: 0; }
+.ack p + p { margin-top: 9px; }
 .ack b {
     display: block;
     margin-bottom: 5px;
@@ -2465,9 +2470,15 @@ _logos = _logo_html("epistorm") + _logo_html("northeastern")
 st.markdown(
     "<hr class='ack-rule'>"
     "<div class='ack'>"
+    "<p>"
     "This work is supported by CDC-RFA-FT-23-0069 from the CDC's Center for Forecasting and "
     "Outbreak Analytics. Contact: "
     "<a href='mailto:c.bay@northeastern.edu'>c.bay@northeastern.edu</a>."
+    "</p>"
+    "<p>"
+    "The authors declare the use of Claude Opus 5 to create this dashboard, and they take "
+    "full responsibility for the final output."
+    "</p>"
     + (f"<div class='ack-logos'>{_logos}</div>" if _logos else "")
     + "</div>",
     unsafe_allow_html=True,
