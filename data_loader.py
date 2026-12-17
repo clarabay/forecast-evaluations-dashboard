@@ -189,6 +189,7 @@ _BASELINES_FLU = [
     "CMU-climate_baseline",
     "NU_Baselines-logrw",
     "NU_Baselines-naive",
+    "NU_Baselines-trend",
     "UGA_CEID-Walk",
     # Left out on purpose: FluSight's *_cat reference models (baseline_cat,
     # dist_cat, equal_cat, national_cat) forecast the rate-change category, and
